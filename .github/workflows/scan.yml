@@ -1,0 +1,144 @@
+name: scan
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/scan.yml
+permissions:
+  contents: write
+concurrency:
+  group: scan
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TG: ${{ secrets.TELEGRAM_TOKEN }}
+          TD: ${{ secrets.TWELVE_API_KEY }}
+          CHAT: ${{ secrets.CHAT_ID }}
+          GH: ${{ github.token }}
+        run: |
+          python3 - <<'EOF'
+          import os, json, time, base64, calendar
+          import urllib.request, urllib.parse, urllib.error
+          SYMBOLS = ["XAU/USD", "BTC/USD", "ETH/USD"]
+          STATE = ("https://api.github.com/repos/"
+                   + os.environ["GITHUB_REPOSITORY"] + "/contents/state.json")
+          HEAD = {"Authorization": "Bearer " + os.environ["GH"],
+                  "Accept": "application/vnd.github+json"}
+
+          def get(url, headers={}, data=None, method=None):
+              req = urllib.request.Request(url, data=data, headers=headers,
+                                           method=method)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.load(r)
+
+          def start(t):
+              return calendar.timegm(time.strptime(t, "%Y-%m-%d %H:%M:%S"))
+
+          def fetch(sym):
+              q = urllib.parse.urlencode({
+                  "symbol": sym, "interval": "4h", "outputsize": 5000,
+                  "timezone": "UTC", "apikey": os.environ["TD"].strip()})
+              d = get("https://api.twelvedata.com/time_series?" + q)
+              if "values" not in d:
+                  raise RuntimeError(d.get("message"))
+              bars = sorted(
+                  (v["datetime"],) + tuple(
+                      float(v[k]) for k in ("open", "high", "low", "close"))
+                  for v in d["values"])
+              return [b for b in bars if start(b[0]) + 14400 <= time.time()]
+
+          def replay(bars):
+              atr = ema = pos = sig = None
+              leave = False
+              events = []
+              for i, (t, o, h, l, c) in enumerate(bars):
+                  if pos and leave:
+                      pos = None
+                  elif sig and not pos:
+                      d, risk = sig
+                      pos = (d, o, o - d * risk, t)
+                  sig, leave = None, False
+                  if pos:
+                      d, entry, sl, when = pos
+                      if (l <= sl if d == 1 else h >= sl):
+                          events.append((t, "stop", d, sl, 0))
+                          pos = None
+                  pc = bars[i - 1][4] if i else c
+                  tr = max(h - l, abs(h - pc), abs(l - pc))
+                  atr = tr if atr is None else atr + (tr - atr) / 20
+                  ema = c if ema is None else ema + (c - ema) * 2 / 201
+                  if i <= 200:
+                      continue
+                  if pos:
+                      if pos[0] == 1:
+                          leave = c < min(b[3] for b in bars[i - 10:i])
+                      else:
+                          leave = c > max(b[2] for b in bars[i - 10:i])
+                      if leave:
+                          events.append((t, "exit", pos[0], c, 0))
+                  elif c > ema and c > max(b[2] for b in bars[i - 20:i]):
+                      sig = (1, 2 * atr)
+                      events.append((t, "entry", 1, c, 2 * atr))
+                  elif c < ema and c < min(b[3] for b in bars[i - 20:i]):
+                      sig = (-1, 2 * atr)
+                      events.append((t, "entry", -1, c, 2 * atr))
+              return events, None if leave else pos
+
+          def describe(sym, event):
+              t, kind, d, price, risk = event
+              side = "شراء" if d == 1 else "بيع"
+              late = time.time() - start(t) - 14400 > 7200
+              if kind == "entry":
+                  if late:
+                      return f"{sym}: إشارة {side} فاتت. لا تدخل."
+                  return (f"{sym}: {side} (تجريبي)\nالسعر: {price:.2f}\n"
+                          f"الوقف: {price - d * risk:.2f}\n"
+                          f"مسافة الوقف: {risk:.2f}")
+              if kind == "exit":
+                  return f"{sym}: أغلق صفقة {side} الآن (السعر {price:.2f})"
+              return f"{sym}: ضُرب وقف صفقة {side} عند {price:.2f}"
+
+          sha, state = None, {}
+          try:
+              f = get(STATE, HEAD)
+              sha = f["sha"]
+              state = json.loads(base64.b64decode(f["content"]))
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+          old, messages, errors = dict(state), [], []
+          for sym in SYMBOLS:
+              time.sleep(9)
+              try:
+                  bars = fetch(sym)
+                  events, pos = replay(bars)
+              except Exception as e:
+                  errors.append(f"{sym}: {e}")
+                  continue
+              last = state.get(sym)
+              if last is None:
+                  now = "لا توجد صفقة"
+                  if pos:
+                      now = "صفقة قديمة مفتوحة حسب القواعد، لا تدخلها"
+                  messages.append(f"{sym}: بدأت المراقبة. {now}.")
+              else:
+                  messages += [describe(sym, e) for e in events if e[0] > last]
+              state[sym] = bars[-1][0]
+          if messages:
+              q = urllib.parse.urlencode({"chat_id": os.environ["CHAT"].strip(),
+                                          "text": "\n\n".join(messages)})
+              get("https://api.telegram.org/bot" + os.environ["TG"].strip()
+                  + "/sendMessage?" + q)
+          if state != old:
+              body = {"message": "update state", "content": base64.b64encode(
+                  json.dumps(state).encode()).decode()}
+              if sha:
+                  body["sha"] = sha
+              get(STATE, HEAD, json.dumps(body).encode(), "PUT")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          EOF
