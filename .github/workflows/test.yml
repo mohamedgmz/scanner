@@ -1,0 +1,29 @@
+name: test
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TG: ${{ secrets.TELEGRAM_TOKEN }}
+          TD: ${{ secrets.TWELVE_API_KEY }}
+        run: |
+          python3 - <<'EOF'
+          import os, json, urllib.request, urllib.parse
+          def get(url):
+              with urllib.request.urlopen(url, timeout=30) as r:
+                  return json.load(r)
+          tg = "https://api.telegram.org/bot" + os.environ["TG"].strip()
+          ups = get(tg + "/getUpdates")["result"]
+          chats = [u["message"]["chat"]["id"] for u in ups
+                   if "message" in u and u["message"]["chat"]["type"] == "private"]
+          if not chats:
+              raise SystemExit("Send a message to your bot, then run again")
+          q = urllib.parse.urlencode({"symbol": "XAU/USD",
+                                      "apikey": os.environ["TD"].strip()})
+          d = get("https://api.twelvedata.com/price?" + q)
+          text = "Bot OK\nXAU/USD: " + str(d.get("price", d.get("message")))
+          text += "\nCHAT_ID: " + str(chats[-1])
+          msg = urllib.parse.urlencode({"chat_id": chats[-1], "text": text})
+          get(tg + "/sendMessage?" + msg)
+          EOF
