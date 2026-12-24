@@ -99,8 +99,8 @@ jobs:
                           f"الوقف: {price - d * risk:.2f}\n"
                           f"مسافة الوقف: {risk:.2f}")
               if kind == "exit":
-                  return f"{sym}: أغلق صفقة {side} الآن (السعر {price:.2f})"
-              return f"{sym}: ضُرب وقف صفقة {side} عند {price:.2f}"
+                  return f"{sym}: أغلق صفقة {side} الآن (السعر {price:.2f}) (إن لم تدخلها فتجاهل)"
+              return f"{sym}: ضُرب وقف صفقة {side} عند {price:.2f} (إن لم تدخلها فتجاهل)"
 
           sha, state = None, {}
           try:
