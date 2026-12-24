@@ -1,0 +1,121 @@
+name: backtest2
+on: workflow_dispatch
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TG: ${{ secrets.TELEGRAM_TOKEN }}
+          TD: ${{ secrets.TWELVE_API_KEY }}
+          CHAT: ${{ secrets.CHAT_ID }}
+        run: |
+          python3 - <<'EOF'
+          import os, json, time, urllib.request, urllib.parse
+          KEY = os.environ["TD"].strip()
+          SYMBOLS = {"XAU/USD": 0.5, "EUR/USD": 0.00015, "GBP/USD": 0.0002,
+                     "USD/JPY": 0.02, "AUD/USD": 0.00018, "USD/CAD": 0.0002,
+                     "USD/CHF": 0.0002, "BTC/USD": 30}
+
+          def get(url):
+              with urllib.request.urlopen(url, timeout=60) as r:
+                  return json.load(r)
+
+          def fetch(sym):
+              rows, end = {}, None
+              for page in range(3):
+                  p = {"symbol": sym, "interval": "4h", "outputsize": 5000,
+                       "timezone": "UTC", "apikey": KEY}
+                  if end:
+                      p["end_date"] = end
+                  time.sleep(9)
+                  try:
+                      d = get("https://api.twelvedata.com/time_series?"
+                              + urllib.parse.urlencode(p))
+                  except Exception as e:
+                      print(sym, e)
+                      break
+                  if "values" not in d:
+                      print(sym, d.get("message"))
+                      break
+                  for v in d["values"]:
+                      rows[v["datetime"]] = tuple(
+                          float(v[k]) for k in ("open", "high", "low", "close"))
+                  end = d["values"][-1]["datetime"]
+              return [(t,) + rows[t] for t in sorted(rows)][:-1]
+
+          def backtest(bars, cost):
+              atr = ema = pos = sig = None
+              leave = False
+              trades = []
+              for i, (t, o, h, l, c) in enumerate(bars):
+                  if pos and leave:
+                      d, entry, sl, risk, when = pos
+                      trades.append((when, (d * (o - entry) - cost) / risk))
+                      pos = None
+                  elif sig and not pos:
+                      d, risk = sig
+                      pos = (d, o, o - d * risk, risk, t)
+                  sig, leave = None, False
+                  if pos:
+                      d, entry, sl, risk, when = pos
+                      price = None
+                      if d * (o - sl) <= 0:
+                          price = o
+                      elif (l <= sl if d == 1 else h >= sl):
+                          price = sl
+                      if price is not None:
+                          trades.append((when, (d * (price - entry) - cost) / risk))
+                          pos = None
+                  pc = bars[i - 1][4] if i else c
+                  tr = max(h - l, abs(h - pc), abs(l - pc))
+                  atr = tr if atr is None else atr + (tr - atr) / 20
+                  ema = c if ema is None else ema + (c - ema) * 2 / 201
+                  if i <= 200:
+                      continue
+                  if pos:
+                      if pos[0] == 1:
+                          leave = c < min(b[3] for b in bars[i - 10:i])
+                      else:
+                          leave = c > max(b[2] for b in bars[i - 10:i])
+                  elif c > ema and c > max(b[2] for b in bars[i - 20:i]):
+                      sig = (1, 2 * atr)
+                  elif c < ema and c < min(b[3] for b in bars[i - 20:i]):
+                      sig = (-1, 2 * atr)
+              return trades
+
+          def pf(rs):
+              loss = -sum(r for r in rs if r < 0)
+              return sum(r for r in rs if r > 0) / loss if loss else 0
+
+          def stats(rs):
+              if not rs:
+                  return "0 trades"
+              eq = peak = dd = 0
+              for r in rs:
+                  eq += r
+                  peak = max(peak, eq)
+                  dd = max(dd, peak - eq)
+              win = 100 * sum(r > 0 for r in rs) / len(rs)
+              return (f"n={len(rs)} win={win:.0f}% PF={pf(rs):.2f} "
+                      f"net={eq:.1f}R DD={dd:.1f}R")
+
+          out, every = ["BACKTEST 2 - H4 BREAKOUT"], []
+          for sym, cost in SYMBOLS.items():
+              bars = fetch(sym)
+              trades = backtest(bars, cost)
+              every += trades
+              since = bars[0][0][:10] if bars else "no data"
+              out.append(f"{sym} ({since}): {stats([r for _, r in trades])}")
+          rs = [r for _, r in sorted(every)]
+          a, b = rs[:len(rs) // 2], rs[len(rs) // 2:]
+          out += ["ALL: " + stats(rs), "1st half: " + stats(a),
+                  "2nd half: " + stats(b)]
+          ok = pf(rs) >= 1.2 and pf(a) > 1 and pf(b) > 1
+          out.append("RESULT: " + ("PASS" if ok else "FAIL"))
+          text = "\n".join(out)
+          print(text)
+          q = urllib.parse.urlencode({"chat_id": os.environ["CHAT"].strip(),
+                                      "text": text})
+          get("https://api.telegram.org/bot" + os.environ["TG"].strip()
+              + "/sendMessage?" + q)
+          EOF
